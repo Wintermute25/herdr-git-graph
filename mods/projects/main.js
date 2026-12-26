@@ -4,21 +4,37 @@ import {
   spaces,
   panes,
   agents,
+  terminals,
+  machines,
   home,
   appHome,
   run,
   exec,
+  hc,
   readTextFile,
   writeTextFile,
   checking,
   theme,
   shared,
+  openOverlay,
+  props,
   setAgentOrder,
   window,
   layout,
 } from "herdr";
-import { agentTitle, agentTooltip, cleanTitle, duration, mostUrgent } from "./agentstate.js";
+import { agentTitle, agentTooltip, duration, mostUrgent } from "./agentstate.js";
 import { agentMark, hoverAgent, hoveredAgent, programIcon } from "./agentview.js";
+import { MASTER_SKILL, toggleMasterRole } from "./master.js";
+import { appRelative, hash } from "./paths.js";
+import { branchVisible, buildProjects, normalizeFolder, spaceFolder, terminalLabel } from "./model.js";
+import { machineGroups } from "./machines.js";
+import { Lookups } from "./lookups.js";
+import { SharedIcons } from "./sharedicons.js";
+import { parseConfigText } from "./icons.js";
+import { loginRow, machineHeader, newSpaceRow } from "./machineview.js";
+import { rail } from "./rail.js";
+import ProjectIconMenu, { ICON_REQUEST_KEY, isProjectMenu, runIconRequest } from "./iconmenu.js";
+import { spaceFolder as newTabFolder } from "./target.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -30,214 +46,169 @@ function find(node, id) {
 }
 
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
-
-const CANDIDATES = [
-  "favicon.svg",
-  "icon.svg",
-  "apple-touch-icon.png",
-  "icon.png",
-  "favicon.png",
-  "public/favicon.svg",
-  "public/icon.svg",
-  "public/apple-touch-icon.png",
-  "public/icon.png",
-  "public/favicon.png",
-  "assets/icon.svg",
-  "assets/icon.png",
-  "src/assets/icon.svg",
-  "src/app/icon.svg",
-  "app/icon.svg",
-  "app/icon.png",
-  "site/public/favicon.svg",
-  "site/dist/favicon.svg",
-  "site/dist/apple-touch-icon.png",
-  "web/public/favicon.svg",
-  "static/favicon.svg",
-  "logo.svg",
-  "logo.png",
-  "public/logo.svg",
-  "public/logo.png",
-  "assets/logo.svg",
-  "assets/logo.png",
-  "src/assets/logo.svg",
-  "site/public/logo.svg",
-  "site/dist/logo.svg",
-  "web/public/logo.svg",
-  "static/logo.svg",
-];
-
 const FOLDED_KEY = "projects.folded";
+const MACHINE_FOLDED_KEY = "projects.machinesFolded";
 const DURATION_MS = 30000;
-const LOGO_RETRY_MS = 60000;
+const HOVER_DWELL_MS = 70;
+const CLOSING_MS = 160;
+
+function createMailbox() {
+  const items = [];
+  const waiters = [];
+  return {
+    next() {
+      if (items.length) return Promise.resolve(items.shift());
+      return new Promise(resolve => waiters.push(resolve));
+    },
+    push(fn) {
+      const resolve = waiters.shift();
+      if (resolve) resolve(fn);
+      else items.push(fn);
+    },
+  };
+}
 
 function isWindowsHost() {
   return window()?.platform === "windows" || /^[A-Za-z]:[\\/]/.test(String(appHome() || ""));
 }
 
-function joinHostPath(...parts) {
-  const sep = isWindowsHost() ? "\\" : "/";
-  return parts
-    .filter(Boolean)
-    .map((p, i) => {
-      const s = String(p).replace(/[\\/]+/g, sep);
-      return i === 0 ? s.replace(/[\\/]+$/, "") : s.replace(/^[\\/]+|[\\/]+$/g, "");
-    })
-    .join(sep);
-}
-
-function logoCacheKey(root, machine) {
-  return `${machine || ""}:${root}`;
-}
-
-function logoFileKey(root, machine) {
-  return String(hash(machine ? `${machine}:${root}` : root));
-}
-
-function psQuote(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-async function ensureDirLocal(dir) {
-  if (isWindowsHost()) await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir], { timeout: 10000 });
-  else await exec("mkdir", ["-p", dir], { timeout: 10000 });
-}
-
-async function writeBase64Local(cacheDir, dstPath, b64) {
-  await ensureDirLocal(cacheDir);
-  const tmpPath = `${dstPath}.b64`;
-  let existing = null;
+function loadSet(key) {
   try {
-    existing = await readTextFile(tmpPath);
-  } catch {}
-  await writeTextFile(tmpPath, b64, existing);
-  const result = isWindowsHost()
-    ? await exec(
-        "powershell",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `[IO.File]::WriteAllBytes(${psQuote(dstPath)}, [Convert]::FromBase64String([IO.File]::ReadAllText(${psQuote(tmpPath)}))); Remove-Item -LiteralPath ${psQuote(tmpPath)} -Force -ErrorAction SilentlyContinue`,
-        ],
-        { timeout: 15000 },
-      )
-    : await exec("sh", ["-c", 'base64 -d "$1" > "$2" && rm -f "$1"', "sh", tmpPath, dstPath], { timeout: 15000 });
-  return result.code === 0;
-}
-
-function joinPath(base, relative) {
-  if (!base) return String(relative ?? "");
-  return `${String(base).replace(/\/+$/, "")}/${String(relative ?? "").replace(/^\/+/, "")}`;
-}
-
-function normalize(path) {
-  if (!path) return "";
-  let value = String(path).replace(/\\/g, "/");
-  if (value === "~") value = home();
-  else if (value.startsWith("~/")) value = joinPath(home(), value.slice(2));
-  if (/^[A-Za-z]:\//.test(value)) {
-    const drive = value.slice(0, 2);
-    const parts = [];
-    for (const part of value.slice(2).split("/")) {
-      if (!part || part === ".") continue;
-      if (part === "..") {
-        if (parts.length && parts.at(-1) !== "..") parts.pop();
-        else parts.push("..");
-      } else parts.push(part);
-    }
-    return `${drive}/${parts.join("/")}`;
+    const saved = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return new Set(Array.isArray(saved) ? saved : []);
+  } catch {
+    return new Set();
   }
-  const absolute = value.startsWith("/");
-  const parts = [];
-  for (const part of value.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (parts.length && parts.at(-1) !== "..") parts.pop();
-      else if (!absolute) parts.push("..");
-    } else parts.push(part);
-  }
-  const result = parts.join("/");
-  return absolute ? `/${result}`.replace(/\/+$/, "") || "/" : result || ".";
 }
 
-function basename(path) {
-  const value = normalize(path);
-  if (value === "/" || value === ".") return value;
-  return value.split("/").at(-1) || value;
-}
-
-function parentOf(path) {
-  const value = normalize(path);
-  if (value === "/" || value === ".") return value;
-  const index = value.lastIndexOf("/");
-  return index <= 0 ? "/" : value.slice(0, index);
-}
-
-function resolveFrom(value, folder) {
-  const text = String(value ?? "").trim();
-  if (!text) return null;
-  if (text.startsWith("/") || /^[A-Za-z]:[\\/]/.test(text)) return normalize(text);
-  return normalize(joinPath(folder, text));
-}
-
-function displayPath(path) {
-  const value = normalize(path);
-  const base = normalize(home());
-  if (value === base) return "~";
-  if (value.startsWith(base + "/")) return `~${value.slice(base.length)}`;
-  return value;
-}
-
-function appRelative(path) {
-  const value = normalize(path);
-  if (!value.startsWith("/")) return value;
-  const target = value.split("/").filter(Boolean);
-  const base = normalize(appHome()).split("/").filter(Boolean);
-  let same = 0;
-  while (same < target.length && same < base.length && target[same] === base[same]) same++;
-  return [...Array(base.length - same).fill(".."), ...target.slice(same)].join("/") || ".";
-}
-
-function folderOf(space, allPanes) {
-  const tabs = new Set((space.tabs ?? []).map((tab) => tab.id));
-  return allPanes.find((pane) => tabs.has(pane.tab) && pane.cwd)?.cwd || space.folder || "";
-}
-
-function hash(text) {
-  let value = 0;
-  for (const char of String(text)) value = (value * 31 + (char.codePointAt(0) ?? 0)) | 0;
-  return Math.abs(value);
-}
-
-function projectRoot(common) {
-  const value = normalize(common);
-  return basename(value) === ".git" ? parentOf(value) : value;
+function projectTooltip(project) {
+  return `${project.name} · ${project.machine ?? "This computer"}\n${project.displayPath}`;
 }
 
 export default class Projects extends View {
   init(_props, cx) {
-    this.roots = {};
-    this.resolving = new Set();
-    this.logos = {};
-    this.logoCheckedAt = {};
-    this.detecting = new Set();
+    const currentProps = props() ?? _props;
+    if (isProjectMenu(currentProps)) {
+      this.menu = new ProjectIconMenu();
+      this.menu.init(currentProps, cx);
+      return;
+    }
+    this.copyId = `${Date.now()}-${Math.random()}`;
+    this.iconRequest = null;
+    this.mailbox = createMailbox();
+    cx.spawn(async taskCx => {
+      for (;;) {
+        const fn = await this.mailbox.next();
+        try {
+          fn(taskCx);
+        } catch {}
+      }
+    });
+    this.masterSkill = false;
     this.config = null;
     this.configLoaded = false;
-    this.hovered = null;
-    try {
-      const saved = JSON.parse(localStorage.getItem(FOLDED_KEY) ?? "[]");
-      this.folded = new Set(Array.isArray(saved) ? saved : []);
-    } catch {
-      this.folded = new Set();
-    }
+    this.configCounter = shared("projects.config") ?? 0;
+    this.folded = loadSet(FOLDED_KEY);
+    this.machinesFolded = loadSet(MACHINE_FOLDED_KEY);
+    this.closing = new Set();
+    this.closingTimers = new Map();
+    this.coreMachines = [];
+    this.hoveredRow = null;
+    this.hoveredAddress = null;
+    this.hoverPending = null;
+    this.hoverTimer = null;
+    this.copiedLogin = null;
+    this.durationRows = [];
+    this.durationLabels = "";
+    this.timer = null;
+    this.machinePollTimer = null;
+    this.configPollTimer = null;
     this.visible = window()?.visible !== false;
-    if (!checking()) this.arm(cx);
+    this.machinesSig = JSON.stringify(machines());
+    this.lookups = new Lookups({
+      exec,
+      readTextFile,
+      writeTextFile,
+      home,
+      appHome,
+      isWindowsHost,
+      storage: globalThis.localStorage,
+      checking,
+      spawn: fn => this.spawn(fn),
+      after: (ms, fn) => this.after(ms, fn),
+      notify: () => this.notify(),
+      machineLayout: () => machines(),
+    });
+    this.sharedIcons = new SharedIcons({
+      exec,
+      readTextFile,
+      writeTextFile,
+      storage: globalThis.localStorage,
+      spawn: fn => this.spawn(fn),
+      after: (ms, fn) => this.after(ms, fn),
+      notify: () => this.notify(),
+      checking,
+      appHome,
+      isWindowsHost,
+    });
+    this.sharedIcons.setVisible(this.visible);
+    if (!checking()) {
+      this.loadConfig();
+      this.findMasterSkill();
+      this.refreshMachines();
+      if (this.visible) this.arm(cx);
+    }
+  }
+
+  post(fn) {
+    this.mailbox.push(fn);
+  }
+
+  spawn(fn) {
+    this.post(cx => { cx.spawn(fn); });
+  }
+
+  notify() {
+    this.post(cx => cx.notify());
+  }
+
+  after(ms, fn) {
+    const handle = {
+      cancelled: false,
+      inner: null,
+      cancel() {
+        handle.cancelled = true;
+        try {
+          handle.inner?.cancel?.();
+        } catch {}
+        handle.inner = null;
+      },
+    };
+    this.post(cx => {
+      if (handle.cancelled || checking()) return;
+      handle.inner = cx.timer.after(ms, timerCx => {
+        handle.inner = null;
+        if (handle.cancelled || checking()) return;
+        fn(timerCx);
+      });
+    });
+    return handle;
   }
 
   arm(cx) {
+    if (checking()) return;
     this.stopTimer();
+    if (window()?.visible === false) {
+      this.visible = false;
+      this.sharedIcons?.setVisible(false);
+      this.stopConfigPoll();
+      return;
+    }
     this.visible = true;
-    this.timer = cx.timer.every(DURATION_MS, (timerCx) => this.tick(timerCx));
+    this.sharedIcons?.setVisible(true);
+    this.timer = cx.timer.every(DURATION_MS, timerCx => this.tick(timerCx));
+    this.scheduleMachinePoll(this.pollInterval());
+    this.scheduleConfigPoll();
   }
 
   stopTimer() {
@@ -246,196 +217,233 @@ export default class Projects extends View {
     this.timer = null;
   }
 
+  stopMachinePoll() {
+    if (!this.machinePollTimer) return;
+    this.machinePollTimer.cancel?.();
+    this.machinePollTimer = null;
+  }
+
+  stopConfigPoll() {
+    if (!this.configPollTimer) return;
+    this.configPollTimer.cancel?.();
+    this.configPollTimer = null;
+  }
+
+  scheduleConfigPoll(delay = 60000) {
+    this.stopConfigPoll();
+    if (checking()) return;
+    if (window()?.visible === false) return;
+    const handle = this.after(delay, () => {
+      if (this.configPollTimer === handle) this.configPollTimer = null;
+      this.pollConfig();
+    });
+    this.configPollTimer = handle;
+  }
+
+  pollConfig() {
+    if (checking()) return;
+    if (window()?.visible === false) {
+      this.visible = false;
+      this.stopTimer();
+      this.stopMachinePoll();
+      this.stopConfigPoll();
+      this.sharedIcons?.setVisible(false);
+      return;
+    }
+    this.loadConfig(true);
+    this.scheduleConfigPoll();
+  }
+
+  pollInterval() {
+    const remote = this.coreMachines.some(machine => machine?.name) || spaces().some(space => space.machine);
+    return remote ? 15000 : 60000;
+  }
+
+  scheduleMachinePoll(delay) {
+    this.stopMachinePoll();
+    if (checking()) return;
+    if (window()?.visible === false) return;
+    const handle = this.after(delay, () => {
+      if (this.machinePollTimer === handle) this.machinePollTimer = null;
+      this.pollMachines();
+    });
+    this.machinePollTimer = handle;
+  }
+
+  pollMachines() {
+    if (checking()) return;
+    if (window()?.visible === false) {
+      this.visible = false;
+      this.stopTimer();
+      this.stopMachinePoll();
+      this.stopConfigPoll();
+      this.sharedIcons?.setVisible(false);
+      return;
+    }
+    this.refreshMachines();
+    this.scheduleMachinePoll(this.pollInterval());
+  }
+
+  refreshMachines() {
+    if (checking()) return;
+    this.spawn(async () => {
+      await Promise.resolve();
+      if (checking()) return;
+      let next = this.coreMachines;
+      try {
+        const result = await hc(["machine", "ls", "--json"]);
+        if (result && result.code === 0) {
+          const parsed = JSON.parse(result.stdout);
+          next = (parsed.machines ?? []).filter(machine => machine && !machine.temporary);
+        }
+      } catch {}
+      if (checking()) return;
+      if (JSON.stringify(next) !== JSON.stringify(this.coreMachines)) {
+        this.coreMachines = next;
+        this.notify();
+        if (this.visible) this.scheduleMachinePoll(this.pollInterval());
+      }
+    });
+  }
+
+  currentDurationLabels(now) {
+    return this.durationRows.map(row => duration(now - row.since)).join("|");
+  }
+
   tick(cx) {
     if (window()?.visible === false) {
       this.visible = false;
       this.stopTimer();
+      this.stopMachinePoll();
+      this.stopConfigPoll();
+      this.sharedIcons?.setVisible(false);
       return;
     }
-    cx.notify();
+    const labels = this.currentDurationLabels(Date.now());
+    if (labels !== this.durationLabels) {
+      this.durationLabels = labels;
+      cx.notify();
+    }
   }
 
-  loadConfig(cx) {
-    if (this.configLoaded || checking()) return;
+  findMasterSkill() {
+    this.spawn(async () => {
+      await Promise.resolve();
+      try {
+        this.masterSkill = Boolean(await readTextFile(`${home()}/${MASTER_SKILL}`));
+      } catch {}
+    });
+  }
+
+  loadConfig(force = false) {
+    if (checking()) return;
+    if (this.configLoaded && !force) return;
     this.configLoaded = true;
-    cx.spawn(async (asyncCx) => {
-      let config = {};
+    this.spawn(async () => {
+      await Promise.resolve();
+      let config = null;
       try {
         const text = await readTextFile(`${appHome()}/projects.json`);
-        const parsed = text ? JSON.parse(text) : {};
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) config = parsed;
+        const parsed = parseConfigText(text);
+        if (parsed.ok) config = parsed.config;
       } catch {}
-      this.config = config;
-      asyncCx.notify();
+      if (checking()) return;
+      if (config === null) return;
+      if (JSON.stringify(config) !== JSON.stringify(this.config ?? {})) {
+        this.config = config;
+        this.notify();
+      }
     });
   }
 
-  resolveRoot(folder, machine, cx) {
-    const cacheKey = `${machine || ""}:${folder}`;
-    if (checking() || this.resolving.has(cacheKey)) return;
-    this.resolving.add(cacheKey);
-    cx.spawn(async (asyncCx) => {
-      let root = this.roots[cacheKey] || folder;
-      try {
-        const opts = machine ? { cwd: folder, on: machine } : { cwd: folder };
-        const result = await exec("git", ["rev-parse", "--git-common-dir"], opts);
-        if (result.code === 0) {
-          const common = resolveFrom(result.stdout, folder);
-          if (common) root = projectRoot(common);
-        }
-      } catch {}
-      this.roots[cacheKey] = root;
-      this.resolving.delete(cacheKey);
-      this.ensureLogo(root, machine, asyncCx);
-      asyncCx.notify();
-    });
+  clearHoverTimer() {
+    if (!this.hoverTimer) return;
+    try {
+      this.hoverTimer.cancel?.();
+    } catch {}
+    this.hoverTimer = null;
   }
 
-  ensureLogo(root, machine, cx) {
-    const key = logoCacheKey(root, machine);
-    if (!root || checking() || this.detecting.has(key)) return;
-    if (Object.prototype.hasOwnProperty.call(this.logos, key)) {
-      if (this.logos[key]) return;
-      if (Date.now() - (this.logoCheckedAt[key] ?? 0) < LOGO_RETRY_MS) return;
+  clearActiveHover() {
+    if (this.hoveredRow === null) return false;
+    const address = this.hoveredAddress;
+    this.hoveredRow = null;
+    this.hoveredAddress = null;
+    if (address) hoverAgent(address, false);
+    return true;
+  }
+
+  pointerHover(id, address, on, cx) {
+    if (checking()) return;
+    if (on) {
+      if (this.hoverPending === id) return;
+      this.clearHoverTimer();
+      this.hoverPending = null;
+      if (this.hoveredRow !== null && this.hoveredRow !== id) this.clearActiveHover();
+      this.hoverPending = id;
+      const token = id;
+      this.hoverTimer = cx.timer.after(HOVER_DWELL_MS, timerCx => {
+        this.hoverTimer = null;
+        if (this.hoverPending !== token) return;
+        this.hoverPending = null;
+        this.hoveredRow = token;
+        this.hoveredAddress = address ?? null;
+        if (address) hoverAgent(address, true);
+        timerCx.notify();
+      });
+      return;
     }
-    this.detecting.add(key);
-    const fileKey = logoFileKey(root, machine);
-    const cacheDir = joinHostPath(appHome(), "data", "projects-logos");
-    cx.spawn(async (asyncCx) => {
-      let logo = null;
-      try {
-        if (machine) {
-          const script = [
-            'root=$1; shift 1',
-            'found=""',
-            'for f in "$@"; do if [ -f "$root/$f" ]; then found="$root/$f"; break; fi; done',
-            'if [ -z "$found" ] && [ "$root" != "$HOME" ]; then',
-            '  matches=$(find "$root" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name target -o -name .venv -o -name vendor \\) -prune -o -type f \\( -name favicon.svg -o -name app-icon.svg -o -name icon.svg -o -name apple-touch-icon.png -o -name icon.png -o -name favicon.png -o -name logo.svg -o -name logo.png \\) -print 2>/dev/null)',
-            '  for name in favicon.svg app-icon.svg icon.svg apple-touch-icon.png icon.png favicon.png logo.svg logo.png; do',
-            '    while IFS= read -r m; do',
-            '      case "$m" in */"$name") found="$m"; break 2 ;; esac',
-            '    done <<EOF',
-            '$matches',
-            'EOF',
-            '  done',
-            'fi',
-            'if [ -n "$found" ]; then',
-            '  ext=$(printf "%s" "${found##*.}" | tr "A-Z" "a-z")',
-            '  if [ "$ext" = "svg" ]; then',
-            '    if command -v rsvg-convert >/dev/null 2>&1; then',
-            '      printf "png\\n"',
-            '      rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" | base64 | tr -d "\\r\\n"',
-            '    elif command -v resvg >/dev/null 2>&1; then',
-            '      tmp=$(mktemp)',
-            '      resvg -w 64 -h 64 "$found" "$tmp" && printf "png\\n" && base64 "$tmp" | tr -d "\\r\\n"; rm -f "$tmp"',
-            '    else',
-            '      printf "svg\\n"',
-            '      base64 "$found" | tr -d "\\r\\n"',
-            '    fi',
-            '  else',
-            '    printf "%s\\n" "$ext"',
-            '    base64 "$found" | tr -d "\\r\\n"',
-            '  fi',
-            'fi',
-          ].join("\n");
-          const result = await exec("sh", ["-c", script, "sh", root, ...CANDIDATES], { cwd: root, on: machine, timeout: 15000 });
-          if (result.code === 0 && result.stdout.trim()) {
-            const text = result.stdout.trim();
-            const nl = text.indexOf("\n");
-            const ext = (nl === -1 ? text : text.slice(0, nl)).trim().toLowerCase();
-            const b64 = (nl === -1 ? "" : text.slice(nl + 1)).replace(/\s+/g, "");
-            if (/^[a-z0-9]+$/.test(ext) && b64) {
-              const dstPath = joinHostPath(cacheDir, `${fileKey}.${ext}`);
-              if (await writeBase64Local(cacheDir, dstPath, b64)) logo = `data/projects-logos/${fileKey}.${ext}`;
-            }
-          }
-        } else if (isWindowsHost()) {
-          const script = [
-            `$root=${psQuote(root)}; $cache=${psQuote(cacheDir)}; $key=${psQuote(fileKey)}; $cands=@(${CANDIDATES.map(psQuote).join(",")})`,
-            "$found=$null",
-            "foreach ($c in $cands) { $p=Join-Path $root $c; if (Test-Path -LiteralPath $p -PathType Leaf) { $found=$p; break } }",
-            "if (-not $found) {",
-            "  $skip=@('node_modules','.git','.next','dist','build','target','.venv','vendor')",
-            "  $names=@('favicon.svg','app-icon.svg','icon.svg','apple-touch-icon.png','icon.png','favicon.png','logo.svg','logo.png')",
-            "  $items=Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -File -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.Name -and -not (($_.FullName -split '[\\\\/]') | Where-Object { $skip -contains $_ }) }",
-            "  foreach ($n in $names) { $m=$items | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if ($m) { $found=$m.FullName; break } }",
-            "}",
-            "if ($found) {",
-            "  $ext=[IO.Path]::GetExtension($found).TrimStart('.').ToLowerInvariant()",
-            "  if ($ext) {",
-            "    New-Item -ItemType Directory -Force -Path $cache | Out-Null",
-            "    $dst=Join-Path $cache ($key + '.' + $ext)",
-            "    Copy-Item -LiteralPath $found -Destination $dst -Force",
-            "    Write-Output ('data/projects-logos/' + $key + '.' + $ext)",
-            "  }",
-            "}",
-          ].join("\n");
-          const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 15000 });
-          const cached = result.code === 0 ? result.stdout.trim() : "";
-          if (cached) logo = cached;
-        } else {
-          const script = [
-            'root=$1; cache=$2; key=$3; home_dir=$4; shift 4',
-            'found=""',
-            'for f in "$@"; do if [ -f "$root/$f" ]; then found="$root/$f"; break; fi; done',
-            'if [ -z "$found" ] && [ "$root" != "$home_dir" ]; then',
-            '  matches=$(find "$root" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name target -o -name .venv -o -name vendor \\) -prune -o -type f \\( -name favicon.svg -o -name app-icon.svg -o -name icon.svg -o -name apple-touch-icon.png -o -name icon.png -o -name favicon.png -o -name logo.svg -o -name logo.png \\) -print 2>/dev/null)',
-            '  for name in favicon.svg app-icon.svg icon.svg apple-touch-icon.png icon.png favicon.png logo.svg logo.png; do',
-            '    while IFS= read -r m; do',
-            '      case "$m" in */"$name") found="$m"; break 2 ;; esac',
-            '    done <<EOF',
-            '$matches',
-            'EOF',
-            '  done',
-            'fi',
-            'if [ -n "$found" ]; then',
-            '  ext="${found##*.}"',
-            '  mkdir -p "$cache"',
-            '  if [ "$ext" = "svg" ]; then',
-            '    dst="$cache/$key.png"',
-            '    if [ ! -f "$dst" ] || [ "$found" -nt "$dst" ]; then',
-            '      if command -v rsvg-convert >/dev/null 2>&1; then rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" -o "$dst"',
-            '      elif command -v resvg >/dev/null 2>&1; then resvg -w 64 -h 64 "$found" -o "$dst"',
-            '      else cp -f "$found" "$cache/$key.svg"; printf "data/projects-logos/%s.svg" "$key"; exit 0; fi',
-            '    fi',
-            '    printf "data/projects-logos/%s.png" "$key"',
-            '  else',
-            '    dst="$cache/$key.$ext"',
-            '    if [ ! -f "$dst" ] || ! cmp -s "$found" "$dst"; then cp -f "$found" "$dst"; fi',
-            '    printf "data/projects-logos/%s.%s" "$key" "$ext"',
-            '  fi',
-            'fi',
-          ].join("\n");
-          const result = await exec("sh", ["-c", script, "sh", root, cacheDir, fileKey, normalize(home()), ...CANDIDATES], { cwd: root });
-          const cached = result.code === 0 ? result.stdout.trim() : "";
-          if (cached) logo = cached;
-        }
-      } catch {}
-      this.logos[key] = logo;
-      this.logoCheckedAt[key] = Date.now();
-      this.detecting.delete(key);
-      asyncCx.notify();
-    });
+    if (this.hoverPending === id) {
+      this.hoverPending = null;
+      this.clearHoverTimer();
+      return;
+    }
+    if (this.hoveredRow === id) {
+      this.hoveredRow = null;
+      this.hoveredAddress = null;
+      if (address) hoverAgent(address, false);
+      cx.notify();
+    }
   }
 
   overrideFor(project) {
-    const config = this.config ?? {};
-    const names = [];
-    if (project.rootPath) names.push(project.rootPath, displayPath(project.rootPath));
-    if (project.key) names.push(project.key);
-    if (project.baseName) names.push(project.baseName);
-    for (const name of names) {
-      const entry = config[name];
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) return entry;
-    }
-    return null;
+    return project.override ?? null;
+  }
+
+  openProjectMenu(project) {
+    const shared = Boolean(
+      project.machine && this.sharedIcons.iconFor(project.rootPath, project.machine),
+    );
+    openOverlay({
+      mod: "projects",
+      kind: "popup",
+      width: 200,
+      props: {
+        menu: "project",
+        owner: this.copyId,
+        rootPath: project.rootPath,
+        machine: project.machine ?? null,
+        hasIcon: Boolean(project.override?.icon || shared),
+      },
+    });
+  }
+
+  takeIconRequest() {
+    const request = shared(ICON_REQUEST_KEY);
+    if (checking() || request?.owner !== this.copyId || request.nonce === this.iconRequest) return;
+    this.iconRequest = request.nonce;
+    this.spawn(() => runIconRequest(request));
   }
 
   logoFor(project) {
     const override = this.overrideFor(project);
     if (override?.icon) return override.icon;
+    if (project.machine) {
+      const shared = this.sharedIcons.iconFor(project.rootPath, project.machine);
+      if (shared) return shared;
+    }
     if (!project.rootPath) return null;
-    return this.logos[logoCacheKey(project.rootPath, project.machine)] ?? null;
+    return this.lookups.logo(project.rootPath, project.machine);
   }
 
   projectColor(project, t) {
@@ -458,88 +466,8 @@ export default class Projects extends View {
     return [...String(project.name || "?")][0]?.toUpperCase() ?? "?";
   }
 
-  collectProjects(cx) {
-    this.loadConfig(cx);
-    const allPanes = panes();
-    const bySpace = new Map();
-    for (const agent of agents()) {
-      if (!bySpace.has(agent.space)) bySpace.set(agent.space, []);
-      bySpace.get(agent.space).push(agent);
-    }
-
-    const projects = [];
-    for (const space of spaces()) {
-      const folder = folderOf(space, allPanes);
-      const actual = normalize(folder) || normalize(home());
-      const cacheKey = `${space.machine || ""}:${actual}`;
-      if (!Object.prototype.hasOwnProperty.call(this.roots, cacheKey)) {
-        this.roots[cacheKey] = actual;
-        if (folder && folder !== "~") this.resolveRoot(actual, space.machine ?? null, cx);
-      }
-      const rootPath = this.roots[cacheKey];
-      const baseName = folder === "~" || (!space.machine && normalize(rootPath) === normalize(home()))
-        ? "~"
-        : basename(rootPath) || basename(folder) || space.name;
-      const items = this.itemsForSpace(space, allPanes, bySpace.get(space.id) ?? []);
-      const project = {
-        key: space.id,
-        machine: space.machine ?? null,
-        rootPath,
-        spaces: [space],
-        spaceItems: [{ space, items }],
-        items,
-        primary: space,
-        name: "",
-        baseName,
-      };
-      const override = this.overrideFor(project);
-      project.name = space.named ? space.name : override?.name ? String(override.name) : baseName || space.name;
-      if (project.rootPath) this.ensureLogo(project.rootPath, project.machine, cx);
-      projects.push(project);
-    }
-    return projects;
-  }
-
-  itemsForSpace(space, allPanes, spaceAgents) {
-    const tabs = new Set((space.tabs ?? []).map((tab) => tab.id));
-    const tabIndex = new Map((space.tabs ?? []).map((tab, index) => [tab.id, tab.index ?? index]));
-    const paneIndex = new Map(allPanes.map((pane, index) => [pane.pane, index]));
-    const paneById = new Map(allPanes.map((pane) => [pane.pane, pane]));
-    const paneByTerminal = new Map(allPanes.filter((pane) => pane.terminal).map((pane) => [pane.terminal, pane]));
-    const agentPanes = new Set(spaceAgents.map((agent) => agent.pane));
-    const agentTerminals = new Set(spaceAgents.map((agent) => agent.address));
-    const items = [];
-    for (const agent of spaceAgents) {
-      const pane = paneById.get(agent.pane) ?? paneByTerminal.get(agent.address) ?? null;
-      items.push({
-        kind: "agent",
-        agent,
-        branch: pane?.branch || null,
-        sort: [tabIndex.get(agent.tab) ?? agent.tab_index ?? 0, paneIndex.get(agent.pane) ?? 0],
-      });
-    }
-    for (const pane of allPanes) {
-      if (!pane.terminal || !tabs.has(pane.tab)) continue;
-      if (agentPanes.has(pane.pane) || agentTerminals.has(pane.terminal)) continue;
-      items.push({
-        kind: "terminal",
-        pane,
-        space,
-        branch: pane.branch || null,
-        sort: [tabIndex.get(pane.tab) ?? 0, paneIndex.get(pane.pane) ?? 0],
-      });
-    }
-    items.sort((a, b) => a.sort[0] - b.sort[0] || a.sort[1] - b.sort[1]);
-    return items;
-  }
-
-  terminalTitle(pane) {
-    if (pane.name) return pane.name;
-    return cleanTitle(pane.title) || pane.program?.name || "Terminal";
-  }
-
   projectStatus(project) {
-    const state = mostUrgent(project.items.filter((item) => item.kind === "agent").map((item) => item.agent.status));
+    const state = mostUrgent(project.items.filter(item => item.kind === "agent").map(item => item.agent.status));
     return state === "idle" ? null : state;
   }
 
@@ -548,7 +476,7 @@ export default class Projects extends View {
     if (source) {
       const path = String(source);
       if (path.toLowerCase().endsWith(".svg")) return svg(path).size(size).flex_none().text_color(t.foreground);
-      return image(appRelative(path)).w(size).h(size).rounded(size >= 24 ? 7 : 4).flex_none();
+      return image(appRelative(path, appHome())).w(size).h(size).rounded(size >= 24 ? 7 : 4).flex_none();
     }
     return div()
       .size(size)
@@ -572,20 +500,24 @@ export default class Projects extends View {
     return div().absolute().left(-9).top(top).w(6).h(1).flex_none().bg(t.border);
   }
 
+  treeLine(t, height, top, last) {
+    return div().absolute().left(-9).top(0).w(1).flex_none().bg(t.border).h(last ? top : height + 2);
+  }
+
   needsYou(t) {
     return div().flex_none().px(6).h(17).rounded(5).bg(t.blocked + "26").text_size(10).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
   }
 
-  mini(item, t) {
+  mini(item, t, offline) {
     const program = item.kind === "agent" ? item.agent.program : item.pane.program;
-    const status = item.kind === "agent" ? item.agent.status : null;
+    const status = offline ? null : item.kind === "agent" ? item.agent.status : null;
     const icon = programIcon(program, 12, t.muted);
     return div()
       .relative()
       .size(12)
       .flex_none()
       .child(icon ?? div().size(12).rounded(3).bg(t.raised).flex().items_center().justify_center().text_size(7).text_color(t.dim).child("•"))
-      .when(status === "working" || status === "blocked", (el) =>
+      .when(!offline && (status === "working" || status === "blocked"), el =>
         el.child(div().absolute().right(-1).bottom(-1).size(4).rounded(2).bg(t[status] ?? t.dim)),
       );
   }
@@ -600,11 +532,12 @@ export default class Projects extends View {
       .justify_center()
       .rounded(4)
       .cursor_pointer()
-      .hover((el) => el.bg(t.hover).text_color(t.foreground))
+      .hover(el => el.bg(t.hover).text_color(t.foreground))
       .tooltip(`New tab in ${project.name}`)
       .on_click((_event, cx) => {
         cx.stop_propagation();
-        run("tab.new", { space: project.primary.id });
+        const folder = newTabFolder(project.primary, panes());
+        run("tab.new", { space: project.primary.id, ...(folder ? { folder } : {}) });
       })
       .child(svg("mods/workspace-chrome/plus.svg").size(12));
   }
@@ -619,27 +552,59 @@ export default class Projects extends View {
       .justify_center()
       .rounded(4)
       .cursor_pointer()
-      .hover((el) => el.bg(t.hover))
+      .hover(el => el.bg(t.hover))
       .on_click((_event, cx) => {
         cx.stop_propagation();
-        folded ? this.folded.delete(project.key) : this.folded.add(project.key);
-        localStorage.setItem(FOLDED_KEY, JSON.stringify([...this.folded]));
+        if (folded) {
+          this.folded.delete(project.key);
+          this.closing.delete(project.key);
+          this.clearClosing(project.key);
+        } else {
+          this.folded.add(project.key);
+          this.closing.add(project.key);
+          this.scheduleClosing(project.key, cx);
+        }
+        if (!checking()) {
+          try {
+            localStorage.setItem(FOLDED_KEY, JSON.stringify([...this.folded]));
+          } catch {}
+        }
         cx.notify();
       })
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).text_color(t.dim));
   }
 
-  projectRow(project, index, t) {
+  scheduleClosing(key, cx) {
+    this.clearClosing(key);
+    const timer = cx.timer.after(CLOSING_MS, timerCx => {
+      this.closingTimers.delete(key);
+      if (!this.closing.has(key)) return;
+      this.closing.delete(key);
+      timerCx.notify();
+    });
+    this.closingTimers.set(key, timer);
+  }
+
+  clearClosing(key) {
+    const timer = this.closingTimers.get(key);
+    if (!timer) return;
+    try {
+      timer.cancel?.();
+    } catch {}
+    this.closingTimers.delete(key);
+  }
+
+  projectRow(project, index, t, offline) {
     const folded = this.folded.has(project.key);
-    const active = project.spaces.some((space) => space.active);
-    const blocked = project.items.some((item) => item.kind === "agent" && item.agent.status === "blocked");
-    const done = project.items.some((item) => item.kind === "agent" && item.agent.status === "done");
+    const active = project.spaces.some(space => space.active);
+    const blocked = !offline && project.items.some(item => item.kind === "agent" && item.agent.status === "blocked");
+    const done = !offline && project.items.some(item => item.kind === "agent" && item.agent.status === "done");
     const extras = folded ? Math.max(0, project.items.length - 4) : 0;
-    const subtitle = project.machine;
+    const rowId = `project:${project.key}`;
     return h_flex()
       .id(`project-${index}`)
       .relative()
-      .min_h(subtitle ? 38 : 34)
+      .h(34)
       .px(6)
       .py(4)
       .gap(8)
@@ -647,11 +612,13 @@ export default class Projects extends View {
       .flex_none()
       .items_center()
       .cursor_pointer()
-      .hover((style) => style.bg(t.hover))
-      .on_hover((on, cx) => {
-        if (on) this.hovered = project.key;
-        else if (this.hovered === project.key) this.hovered = null;
-        cx.notify();
+      .tooltip(projectTooltip(project))
+      .hover(style => style.bg(t.hover))
+      .on_hover((on, cx) => this.pointerHover(rowId, null, on, cx))
+      .on_mouse_down("right", (event, cx) => {
+        cx?.stop_propagation?.();
+        event?.stop_propagation?.();
+        this.openProjectMenu(project);
       })
       .on_click(() => run("space.select", { id: project.primary.id }))
       .child(this.logo(project, 30, t))
@@ -664,74 +631,56 @@ export default class Projects extends View {
             div()
               .truncate()
               .text_size(13)
-              .when(active, (el) => el.font_semibold().text_color(t.foreground))
-              .when(!active, (el) => el.font_medium().text_color(t.muted))
+              .when(active, el => el.font_semibold().text_color(t.foreground))
+              .when(!active, el => el.font_medium().text_color(t.muted))
               .child(project.name),
-          )
-          .when(Boolean(subtitle), (el) =>
-            el.child(
-              div().truncate().text_size(11).text_color(t.dim).child(subtitle),
-            ),
           ),
       )
-      .when(blocked, (el) => el.child(this.needsYou(t)))
-      .when(!blocked && done && folded, (el) => el.child(div().size(7).flex_none().rounded(4).bg(t.done ?? t.accent)))
-      .when(folded && project.items.length > 0, (el) =>
-        el.child(h_flex().flex_none().gap(3).items_center().children(project.items.slice(0, 4).map((item) => this.mini(item, t)))),
+      .when(blocked, el => el.child(this.needsYou(t)))
+      .when(!blocked && done && folded, el => el.child(div().size(7).flex_none().rounded(4).bg(t.done ?? t.accent)))
+      .when(folded && project.items.length > 0, el =>
+        el.child(h_flex().flex_none().gap(3).items_center().children(project.items.slice(0, 4).map(item => this.mini(item, t, offline)))),
       )
-      .when(folded && extras > 0, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${extras}`)))
-      .when(this.hovered === project.key, (el) => el.child(this.addButton(project, index, t)))
+      .when(folded && extras > 0, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${extras}`)))
+      .when(this.hoveredRow === rowId && !offline, el => el.child(this.addButton(project, index, t)))
       .child(this.chevron(project, index, folded, t));
   }
 
-  spaceRow(space, t) {
-    const label = space.branch || space.name;
-    return h_flex()
-      .id(`project-space-${hash(space.id)}`)
-      .relative()
-      .h(25)
-      .flex_none()
-      .px(6)
-      .gap(6)
-      .rounded(6)
-      .items_center()
-      .cursor_pointer()
-      .when(space.active, (el) => el.bg(t.selected))
-      .when(!space.active, (el) => el.hover((style) => style.bg(t.hover)))
-      .on_click(() => run("space.select", { id: space.id }))
-      .child(this.branchTick(t, 12))
-      .child(svg("mods/workspace-chrome/branch.svg").size(11).flex_none().text_color(t.dim))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(space.active ? t.foreground : t.muted).child(label))
-      .when(space.status === "blocked" || space.status === "working" || space.status === "done", (el) =>
-        el.child(agentMark(space.status, 12, t)),
-      );
-  }
-
-  itemRow(item, t, now, nested) {
+  itemRow(item, t, now, offline, project, last) {
     const agent = item.kind === "agent" ? item.agent : null;
     const pane = item.kind === "terminal" ? item.pane : null;
+    const address = agent ? agent.address : pane.terminal;
+    const isMaster = Boolean(item.master);
     const program = agent ? agent.program : pane.program;
     const focused = agent ? agent.focused : pane.focused;
-    const title = agent ? agentTitle(agent) : this.terminalTitle(pane);
-    const branch = item.branch;
+    const homeDir = project.machine ? "" : home();
+    const title = agent ? agentTitle(agent) : terminalLabel(pane, project.rootPath, homeDir);
+    const showBranch = branchVisible(item.branch);
+    const rowHeight = showBranch ? 38 : 30;
+    const center = rowHeight / 2;
+    const rowId = `item:${project.key}:${address}`;
+    const hovered = this.hoveredRow === rowId;
+    const showStar = !offline && (isMaster || (hovered && this.masterSkill));
+    const showDuration = !offline && !showStar && Boolean(agent?.since);
+    if (showDuration) this.durationRows.push({ since: agent.since });
     const icon = programIcon(program, 15, focused ? t.foreground : t.muted);
     return h_flex()
-      .id(`project-item-${hash(agent ? agent.address : pane.terminal)}`)
+      .id(`project-item-${hash(address)}`)
       .relative()
-      .min_h(branch ? 38 : 30)
-      .when(Boolean(branch), (el) => el.py(4))
+      .h(rowHeight)
       .flex_none()
       .items_center()
       .gap(8)
       .rounded(8)
       .cursor_pointer()
-      .when(nested, (el) => el.pl(12))
-      .when(!nested, (el) => el.pl(8))
+      .pl(8)
       .pr(8)
-      .when(focused, (el) => el.bg(t.selected))
-      .when(!focused && Boolean(agent) && hoveredAgent() === agent?.address, (el) => el.bg(t.hover))
-      .when(!focused, (el) => el.hover((style) => style.bg(t.hover)))
-      .when(Boolean(agent), (el) => el.tooltip(agentTooltip(agent, now)).on_hover((on) => hoverAgent(agent.address, on)))
+      .when(focused, el => el.bg(t.selected))
+      .when(isMaster && !offline, el => el.bg(focused ? t.ansi3 + "33" : t.ansi3 + "18"))
+      .when(!focused && Boolean(agent) && hoveredAgent() === agent?.address, el => el.bg(t.hover))
+      .when(!focused, el => el.hover(style => style.bg(isMaster && !offline ? t.ansi3 + "26" : t.hover)))
+      .when(Boolean(agent), el => el.tooltip(agentTooltip(agent, now)))
+      .on_hover((on, cx) => this.pointerHover(rowId, agent?.address ?? null, on, cx))
       .on_click(() => {
         if (agent) {
           run("agent.focus", { terminal: agent.address });
@@ -741,7 +690,8 @@ export default class Projects extends View {
         run("tab.select", { id: pane.tab });
         run("pane.focus", { pane: pane.pane });
       })
-      .child(this.branchTick(t, branch ? 19 : 15))
+      .child(this.treeLine(t, rowHeight, center, last))
+      .child(this.branchTick(t, center))
       .child(icon ?? this.glyph(t, 15))
       .child(
         v_flex()
@@ -752,73 +702,117 @@ export default class Projects extends View {
             div()
               .truncate()
               .text_size(12.5)
-              .when(focused, (el) => el.font_medium().text_color(t.foreground))
-              .when(!focused, (el) => el.text_color(t.muted))
+              .when(focused, el => el.font_medium().text_color(t.foreground))
+              .when(!focused, el => el.text_color(t.muted))
+              .when(isMaster && !offline, el => el.font_medium().text_color(t.ansi3))
               .child(title),
           )
-          .when(Boolean(branch), (el) =>
+          .when(showBranch, el =>
             el.child(
               h_flex()
                 .items_center()
                 .gap(4)
                 .min_w(0)
                 .child(svg("mods/workspace-chrome/branch.svg").size(9.5).flex_none().text_color(t.dim))
-                .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(branch)),
+                .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(item.branch)),
             ),
           ),
       )
-      .when(Boolean(agent && agent.since), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - agent.since))))
-      .child(agent ? agentMark(agent.status, 13, t) : div().size(5).flex_none().rounded(3).bg(pane.focused ? t.accent : t.dim));
+      .when(showStar || showDuration, el =>
+        el.child(
+          div()
+            .w(22)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .when(showStar, slot =>
+              slot.child(
+                div()
+                  .size(16)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(4)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(isMaster ? t.ansi3 : t.dim)
+                  .hover(style => style.bg(t.hover).text_color(t.ansi3))
+                  .tooltip(isMaster ? "Remove Master role" : "Set as Master")
+                  .on_click((_event, clickCx) => {
+                    clickCx.stop_propagation();
+                    if (checking()) return;
+                    toggleMasterRole(hc, address, isMaster).then(() => this.notify()).catch(() => {});
+                  })
+                  .child(isMaster ? "★" : "☆"),
+              ),
+            )
+            .when(showDuration && !showStar, slot =>
+              slot.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - agent.since))),
+            ),
+        ),
+      )
+      .child(agent ? agentMark(offline ? "idle" : agent.status, 13, t) : div().size(5).flex_none().rounded(3).bg(pane.focused ? t.accent : t.dim));
   }
 
-  projectChildren(project, t, now) {
-    const groups = project.spaceItems;
-    if (!groups.length) return [];
-    const distinctSpaces =
-      project.spaces.length > 1 &&
-      project.spaces.some((space) => Boolean(space.branch) || (space.named && space.name !== project.baseName));
-    if (!distinctSpaces) {
-      if (!project.items.length) return [];
-      return [
-        v_flex()
-          .flex_none()
-          .ml(20)
-          .pl(9)
-          .gap(2)
-          .border_l_1()
-          .border_color(t.border)
-          .children(project.items.map((item) => this.itemRow(item, t, now, false))),
-      ];
-    }
-    return groups.map((group) =>
-      v_flex()
-        .flex_none()
-        .ml(17)
-        .pl(9)
-        .gap(2)
-        .border_l_1()
-        .border_color(t.border)
-        .child(this.spaceRow(group.space, t))
-        .children(group.items.map((item) => this.itemRow(item, t, now, true))),
-    );
+  itemHeight(item) {
+    return branchVisible(item.branch) ? 38 : 30;
   }
 
-  projectCard(project, index, t, now) {
-    const active = project.spaces.some((space) => space.active);
+  childrenHeight(project) {
+    const items = project.items;
+    if (!items.length) return 0;
+    return items.reduce((sum, item) => sum + this.itemHeight(item), 0) + (items.length - 1) * 2;
+  }
+
+  projectTree(project, t, now, offline) {
+    return v_flex()
+      .flex_none()
+      .ml(20)
+      .pl(9)
+      .gap(2)
+      .children(project.items.map((item, index) => this.itemRow(item, t, now, offline, project, index === project.items.length - 1)));
+  }
+
+  projectCard(project, index, t, now, offline) {
+    const active = project.spaces.some(space => space.active);
     const expanded = !this.folded.has(project.key);
-    const children = expanded ? this.projectChildren(project, t, now) : [];
+    const closing = this.closing.has(project.key);
+    const height = this.childrenHeight(project);
     return v_flex()
       .flex_none()
       .p(5)
       .gap(4)
       .rounded(11)
-      .when(active, (el) => el.bg(t.surface).border_1().border_color(t.border))
-      .when(!active, (el) => el.border_1().border_color(t.chrome))
-      .child(this.projectRow(project, index, t))
-      .children(children);
+      .when(offline, el => el.opacity(0.5))
+      .when(active, el => el.bg(t.surface).border_1().border_color(t.border))
+      .when(!active, el => el.border_1().border_color(t.chrome))
+      .child(this.projectRow(project, index, t, offline))
+      .child(
+        v_flex()
+          .id(`project-children-${hash(project.key)}`)
+          .flex_none()
+          .overflow_hidden()
+          .h(expanded ? height : 0)
+          .transition("height", { duration: 140, easing: "ease-out" })
+          .when((expanded || closing) && project.items.length > 0, el => el.child(this.projectTree(project, t, now, offline))),
+      );
   }
 
-  header(t) {
+  toggleMachineFold(machine, cx) {
+    const key = machine ?? "";
+    if (this.machinesFolded.has(key)) this.machinesFolded.delete(key);
+    else this.machinesFolded.add(key);
+    if (!checking()) {
+      try {
+        localStorage.setItem(MACHINE_FOLDED_KEY, JSON.stringify([...this.machinesFolded]));
+      } catch {}
+    }
+    cx?.notify?.();
+  }
+
+  header(t, hasHeaders) {
     return h_flex()
       .h(31)
       .pl(16)
@@ -827,111 +821,131 @@ export default class Projects extends View {
       .justify_between()
       .flex_none()
       .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Projects"))
-      .child(
-        div()
-          .id("projects-new")
-          .size(26)
-          .flex_none()
-          .flex()
-          .items_center()
-          .justify_center()
-          .rounded(6)
-          .cursor_pointer()
-          .hover((el) => el.bg(t.hover).text_color(t.foreground))
-          .tooltip("New space")
-          .on_click(() => run("space.new"))
-          .child(svg("mods/workspace-chrome/plus.svg").size(14)),
-      );
-  }
-
-  railTile(project, t) {
-    const active = project.spaces.some((space) => space.active);
-    const status = this.projectStatus(project);
-    return h_flex()
-      .id(`project-rail-${hash(project.key)}`)
-      .w(36)
-      .h(34)
-      .flex_none()
-      .items_center()
-      .justify_center()
-      .rounded(8)
-      .cursor_pointer()
-      .when(active, (el) => el.bg(t.selected))
-      .when(!active, (el) => el.hover((style) => style.bg(t.hover)))
-      .tooltip(project.name)
-      .on_click(() => run("space.select", { id: project.primary.id }))
-      .child(
-        div()
-          .relative()
-          .flex_none()
-          .child(this.logo(project, 28, t))
-          .when(Boolean(status), (el) =>
-            el.child(div().absolute().right(-1).bottom(-1).size(7).rounded(4).border_1().border_color(t.chrome).bg(t[status] ?? t.dim)),
-          ),
-      );
-  }
-
-  rail(t, projects) {
-    return v_flex()
-      .size_full()
-      .min_h(0)
-      .bg(t.chrome)
-      .text_size(13)
-      .child(
-        h_flex()
-          .h(31)
-          .flex_none()
-          .items_center()
-          .justify_center()
-          .child(
-            div()
-              .id("projects-new-rail")
-              .size(26)
-              .flex_none()
-              .flex()
-              .items_center()
-              .justify_center()
-              .rounded(6)
-              .cursor_pointer()
-              .hover((el) => el.bg(t.hover).text_color(t.foreground))
-              .tooltip("New space")
-              .on_click(() => run("space.new"))
-              .child(svg("mods/workspace-chrome/plus.svg").size(14)),
-          ),
-      )
-      .child(
-        v_flex()
-          .id("projects-rail")
-          .flex_1()
-          .min_h(0)
-          .py(2)
-          .gap(3)
-          .items_center()
-          .overflow_y_scrollbar()
-          .mode("always")
-          .children(projects.map((project) => this.railTile(project, t))),
+      .when(!hasHeaders, el =>
+        el.child(
+          div()
+            .id("projects-new")
+            .size(26)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover(style => style.bg(t.hover).text_color(t.foreground))
+            .tooltip("New space")
+            .on_click(() => run("space.new"))
+            .child(svg("mods/workspace-chrome/plus.svg").size(14)),
+        ),
       );
   }
 
   render(cx) {
+    if (this.menu) return this.menu.render(cx);
+    this.takeIconRequest();
     const t = theme();
-    if (!this.visible && window()?.visible !== false && !checking()) this.arm(cx);
-    const projects = this.collectProjects(cx);
-    const order = projects.flatMap((project) =>
-      project.spaceItems.flatMap((group) => group.items.filter((item) => item.kind === "agent").map((item) => item.agent.address)),
+    const configCounter = shared("projects.config") ?? 0;
+    let sharedForce = false;
+    if (configCounter !== this.configCounter) {
+      this.configCounter = configCounter;
+      this.loadConfig(true);
+      this.scheduleConfigPoll();
+      sharedForce = true;
+    }
+    if (!this.visible && window()?.visible !== false && !checking()) {
+      this.arm(cx);
+      this.refreshMachines();
+    }
+    const layouts = machines();
+    const layoutsSig = JSON.stringify(layouts);
+    if (layoutsSig !== this.machinesSig) {
+      this.machinesSig = layoutsSig;
+      if (!checking()) this.refreshMachines();
+    }
+    this.lookups.setMachines(layouts);
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const allAgents = agents();
+    const allTerminals = terminals();
+    const homeDir = home();
+    const roots = {};
+    const rootKeys = new Set();
+    for (const space of allSpaces) {
+      const folder = spaceFolder(space, allPanes);
+      const actual = normalizeFolder(folder, space.machine, homeDir);
+      const key = `${space.machine || ""}:${actual}`;
+      rootKeys.add(key);
+      roots[key] = this.lookups.wantRoot(actual, space.machine ?? null);
+    }
+    const projects = buildProjects({
+      spaces: allSpaces,
+      panes: allPanes,
+      agents: allAgents,
+      terminals: allTerminals,
+      roots,
+      overrides: this.config ?? {},
+      home: homeDir,
+    });
+    const logoKeys = new Set();
+    for (const project of projects) {
+      if (!project.rootPath) continue;
+      logoKeys.add(`${project.machine || ""}:${project.rootPath}`);
+      this.lookups.wantLogo(project.rootPath, project.machine);
+    }
+    this.lookups.prune(rootKeys, logoKeys);
+    this.lookups.pump();
+    const order = projects.flatMap(project =>
+      project.items.filter(item => item.kind === "agent").map(item => item.agent.address),
     );
     setAgentOrder(order);
-    if (narrow()) return this.rail(t, projects);
-
+    const groups = machineGroups({ layouts, core: this.coreMachines, projects });
+    const hasHeaders = groups.some(group => Boolean(group.machine));
+    const connected = new Map(groups.map(group => [group.machine ?? null, group.connected]));
+    const offlineOf = project => Boolean(project.machine) && !(connected.get(project.machine) ?? false);
+    const sharedConnected = new Set(
+      groups.filter(group => group.machine && group.connected).map(group => group.machine),
+    );
+    const sharedVisible = window()?.visible !== false && this.visible;
+    this.sharedIcons.update({
+      projects,
+      connected: sharedConnected,
+      visible: sharedVisible,
+      force: sharedForce,
+    });
+    this.durationRows = [];
     const now = Date.now();
-    const cards = projects.map((project, index) => this.projectCard(project, index, t, now));
-
+    if (narrow()) {
+      this.durationLabels = "";
+      return rail(this, t, groups, hasHeaders, offlineOf);
+    }
+    const cards = [];
+    if (!hasHeaders) {
+      groups.flatMap(group => group.projects).forEach((project, index) => {
+        cards.push(this.projectCard(project, index, t, now, offlineOf(project)));
+      });
+    } else {
+      let index = 0;
+      for (const group of groups) {
+        const folded = this.machinesFolded.has(group.machine ?? "");
+        cards.push(machineHeader(this, group, t, cx, folded));
+        if (group.state === "needs_login") cards.push(loginRow(this, group, t));
+        if (folded) continue;
+        if (group.projects.length) {
+          for (const project of group.projects) {
+            cards.push(this.projectCard(project, index++, t, now, offlineOf(project)));
+          }
+        } else if (group.connected) {
+          cards.push(newSpaceRow(group, t));
+        }
+      }
+    }
+    this.durationLabels = this.currentDurationLabels(now);
     return v_flex()
       .size_full()
       .min_h(0)
       .bg(t.chrome)
       .text_size(13)
-      .child(this.header(t))
+      .child(this.header(t, hasHeaders))
       .child(
         v_flex()
           .id("projects-list")

@@ -25,8 +25,8 @@ function sample() {
   return { root, git, commit };
 }
 
-async function close(root, folder, branch, tidyWorktrees = true) {
-  globalThis.herdrStub.props = { tidyWorktrees };
+async function close(root, folder, branch, props = { tidyWorktrees: true }) {
+  globalThis.herdrStub.propsValue = props;
   globalThis.herdrStub.dialogs = [];
   const view = new GitGraph();
   view.repoRoot = join(root, "repo");
@@ -108,8 +108,10 @@ test("leaves clean worktrees alone unless tidying is turned on", async () => {
   const { root, git } = sample();
   try {
     git("repo", "worktree", "add", "-q", "-b", "clean", "../clean");
-    assert.deepEqual(await close(root, "clean", "clean", false), { kept: true, dialog: null });
-    assert.deepEqual(await close(root, "clean", "clean", undefined), { kept: false, dialog: null });
+    for (const props of [null, {}, { tidyWorktrees: false }, { tidyWorktrees: "true" }]) {
+      assert.deepEqual(await close(root, "clean", "clean", props), { kept: true, dialog: null });
+    }
+    assert.deepEqual(await close(root, "clean", "clean"), { kept: false, dialog: null });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

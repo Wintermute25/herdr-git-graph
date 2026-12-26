@@ -862,6 +862,7 @@ export default class GitGraph extends View {
         dirtyCount: wt.dirtyCount,
         ahead: wt.ahead,
         skipPermissions: props()?.skipPermissions === true,
+        tidyWorktrees: tidyEnabled(),
         space: spaces().find(space => space.active)?.id ?? null,
       },
     });
@@ -1046,6 +1047,7 @@ export default class GitGraph extends View {
               dirtyCount,
               ahead,
               skipPermissions: props()?.skipPermissions === true,
+              tidyWorktrees: tidyEnabled(),
               space: activeSpaceId ?? null,
             },
           });
@@ -2172,7 +2174,7 @@ export default class GitGraph extends View {
     const machine = this.repoMachine;
     const baseBranch = this.baseBranch;
     this.runWorktreeAction(`Merging ${this.worktreeLabel(wt)}...`, cx, async asyncCx => {
-      const result = await execTool("wt", ["merge", "--yes", "--no-ff", "--no-squash", "--no-remove"], execOpts(wt.path, machine, 300000));
+      const result = await execTool("wt", ["merge", "--yes", "--no-ff", "--no-squash", ...(tidyEnabled() ? [] : ["--no-remove"])], execOpts(wt.path, machine, 300000));
       if (!result || result.code !== 0) throw new Error(commandFailure(result, "wt merge failed"));
       this.selectedWorktree = null;
       this.worktreeDetails = null;
