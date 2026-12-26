@@ -1224,3 +1224,19 @@ test("the Master star is offered only where its skill is installed", async () =>
     assert.deepEqual(tooltips(), installed ? ["Set as Master"] : []);
   }
 });
+
+test("a session in a removed folder says so and the project keeps its name", async () => {
+  const removed = "/home/test/work/.git/wt/trash/task-1 (deleted)";
+  const { tree, restore } = await renderView({
+    spaces: [{ ...space("s1", null, "/home/test/work"), named: false }],
+    panes: [pane("a1", "s1", { cwd: removed }), pane("a2", "s1")],
+    agents: [agent("a1", "s1", "working"), agent("a2", "s1", "idle")],
+  });
+  const text = textOf(tree);
+  assert.match(text, /work/);
+  assert.doesNotMatch(text, /deleted|trash/);
+  assert.equal(text.match(/folder removed/g).length, 1);
+  assert.equal(byId(tree, `project-item-${hash("a1")}`).height, 38);
+  assert.equal(byId(tree, `project-item-${hash("a2")}`).height, 30);
+  restore();
+});

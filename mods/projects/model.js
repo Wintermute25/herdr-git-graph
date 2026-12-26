@@ -1,10 +1,11 @@
 import { basename, displayPath, normalize } from "./paths.js";
 import { collectMasterAddresses, sortItemsWithMasters } from "./master.js";
 import { cleanTitle } from "./agentstate.js";
+import { isRemovedFolder, pickFolder } from "./folder.js";
 
 export function spaceFolder(space, allPanes = []) {
   const tabs = new Set((space.tabs ?? []).map(tab => tab.id));
-  return allPanes.find(pane => tabs.has(pane.tab) && pane.cwd)?.cwd || space.folder || "";
+  return pickFolder(allPanes.filter(pane => tabs.has(pane.tab) && pane.cwd).map(pane => pane.cwd), space.folder);
 }
 
 export function normalizeFolder(folder, machine, homeDir = "") {
@@ -49,7 +50,7 @@ export function terminalLabel(pane, projectRootPath, homeDir = "") {
   const programName = pane?.program?.name || pane?.program?.key || "Terminal";
   if (!pane?.program?.shell) return cleanTitle(pane?.title) || programName;
   const cwd = normalize(pane?.cwd ?? "", homeDir);
-  if (!cwd) return programName;
+  if (!cwd || isRemovedFolder(pane.cwd)) return programName;
   const root = normalize(projectRootPath ?? "", homeDir);
   if (!root || cwd === root) return programName;
   return relativeToRoot(cwd, root) || programName;
@@ -74,6 +75,7 @@ function itemsForSpace(space, allPanes, spaceAgents, masterSet, maps) {
       kind: "agent",
       agent,
       branch: pane?.branch || null,
+      removed: isRemovedFolder(pane?.cwd),
       master: masterSet?.has(agent.address) ?? false,
       sort: [tabIndex.get(agent.tab) ?? agent.tab_index ?? 0, maps.paneIndex.get(agent.pane) ?? 0],
     });
@@ -86,6 +88,7 @@ function itemsForSpace(space, allPanes, spaceAgents, masterSet, maps) {
       pane,
       space,
       branch: pane.branch || null,
+      removed: isRemovedFolder(pane.cwd),
       master: masterSet?.has(pane.terminal) ?? false,
       sort: [tabIndex.get(pane.tab) ?? 0, maps.paneIndex.get(pane.pane) ?? 0],
     });

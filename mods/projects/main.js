@@ -655,8 +655,8 @@ export default class Projects extends View {
     const focused = agent ? agent.focused : pane.focused;
     const homeDir = project.machine ? "" : home();
     const title = agent ? agentTitle(agent) : terminalLabel(pane, project.rootPath, homeDir);
-    const showBranch = branchVisible(item.branch);
-    const rowHeight = showBranch ? 38 : 30;
+    const showBranch = !item.removed && branchVisible(item.branch);
+    const rowHeight = this.itemHeight(item);
     const center = rowHeight / 2;
     const rowId = `item:${project.key}:${address}`;
     const hovered = this.hoveredRow === rowId;
@@ -716,6 +716,9 @@ export default class Projects extends View {
                 .child(svg("mods/workspace-chrome/branch.svg").size(9.5).flex_none().text_color(t.dim))
                 .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(item.branch)),
             ),
+          )
+          .when(item.removed, el =>
+            el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.ansi3).child("folder removed")),
           ),
       )
       .when(showStar || showDuration, el =>
@@ -757,7 +760,7 @@ export default class Projects extends View {
   }
 
   itemHeight(item) {
-    return branchVisible(item.branch) ? 38 : 30;
+    return item.removed || branchVisible(item.branch) ? 38 : 30;
   }
 
   childrenHeight(project) {

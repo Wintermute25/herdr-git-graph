@@ -15,6 +15,7 @@ import {
   notify,
   props,
 } from "herdr";
+import { pickFolder } from "./folder.js";
 import { hasUnfinishedWork, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 import { unsavedIgnored } from "./ignored.js";
 import { grewWhileLoading } from "./history.js";
@@ -82,15 +83,14 @@ function normalizeNewlines(text) {
   return String(text || "").replace(/\r\n/g, "\n");
 }
 
-function activeTarget() {
+export function activeTarget() {
   const list = spaces();
   if (!list.length) return { cwd: null, machine: null };
   const space = list.find(item => item.active) || list[0];
   const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
   const spacePanes = panes().filter(pane => pane.cwd && tabIds.has(pane.tab));
-  const focused = spacePanes.find(pane => pane.focused);
   return {
-    cwd: focused?.cwd || spacePanes[0]?.cwd || space.folder || null,
+    cwd: pickFolder([...spacePanes.filter(pane => pane.focused), ...spacePanes].map(pane => pane.cwd), space.folder) || null,
     machine: space.machine ?? null,
   };
 }
