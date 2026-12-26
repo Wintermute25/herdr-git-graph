@@ -30,6 +30,7 @@ import { OPERATION_FILES, detectBaseBranch, parseRemoteRefs, readOperation, same
 const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
+const STALE_AFTER_MS = 30000;
 const PR_TTL_MS = 60000;
 const PAGE_SIZE = 60;
 const LOAD_MORE_THRESHOLD_PX = 900;
@@ -600,6 +601,9 @@ export default class GitGraph extends View {
     this.prefetching = false;
     this.pendingPrefetch = false;
     this.lastPollAt = 0;
+    this.checkedAt = 0;
+    this.failing = false;
+    this.worktreeRoots = new Map();
     this.nonGitKeys = new Set();
     this.notGitRepo = false;
     this.selectedHash = null;
@@ -695,6 +699,8 @@ export default class GitGraph extends View {
   }
 
   clearRepo() {
+    this.checkedAt = 0;
+    this.failing = false;
     this.repoRoot = null;
     this.repoMachine = null;
     this.branch = null;
@@ -1098,6 +1104,7 @@ export default class GitGraph extends View {
         if (this.pendingCwd === cwd) {
           this.loading = false;
         }
+        this.failing = true;
         this.loadingMore = false;
         this.refreshing = false;
         this.pendingPrefetch = false;
@@ -1389,7 +1396,64 @@ export default class GitGraph extends View {
     return enriched;
   }
 
-  async runCheck(cwd, machine, force, cx) {
+  async folderMissing(cwd, machine) {
+    try {
+      const result = !machine && isWindowsHost()
+        ? await exec("cmd", ["/c", "if", "exist", cwd, "(exit", "0)", "else", "(exit", "1)"], execOpts(null, null, 5000))
+        : await exec("test", ["-d", cwd], execOpts(null, machine, 5000));
+      return result?.code === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  async replacementFolder(cwd, machine) {
+    const machineKey = machine ?? "";
+    const path = normalizePathForMatch(cwd);
+    const candidates = [];
+    for (const entry of this.worktreeRoots.values()) {
+      if (entry.machine === machineKey && isInside(path, entry.path)) candidates.push(entry.root);
+    }
+    const space = spaces().find(item => item.active);
+    if (space && (space.machine ?? "") === machineKey) {
+      const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
+      candidates.push(...panes().filter(pane => pane.cwd && tabIds.has(pane.tab)).map(pane => pickFolder([pane.cwd])), space.folder);
+    }
+    for (const folder of new Set(candidates.filter(Boolean))) {
+      if (normalizePathForMatch(folder) === path) continue;
+      try {
+        const result = await exec("git", ["-C", folder, "rev-parse", "--show-toplevel"], execOpts(null, machine, 8000));
+        if (result?.code === 0 && String(result.stdout ?? "").trim()) return folder;
+      } catch {}
+    }
+    return null;
+  }
+
+  rememberWorktrees(worktrees, repoRoot, machine) {
+    const root = primaryRoot(worktrees, repoRoot);
+    const machineKey = machine ?? "";
+    for (const wt of worktrees) {
+      const path = normalizePathForMatch(wt.path);
+      if (path && path !== normalizePathForMatch(root)) this.worktreeRoots.set(`${machineKey}|${path}`, { machine: machineKey, path, root });
+    }
+  }
+
+  markFresh() {
+    this.failing = false;
+    this.checkedAt = Date.now();
+    this.lastPollAt = this.checkedAt;
+  }
+
+  staleLabel(now = Date.now()) {
+    if (!this.failing || !this.checkedAt || now - this.checkedAt < STALE_AFTER_MS) return null;
+    const at = new Date(this.checkedAt);
+    const two = value => String(value).padStart(2, "0");
+    const time = `${two(at.getHours())}:${two(at.getMinutes())}`;
+    const day = at.toDateString() === new Date(now).toDateString() ? "" : `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} `;
+    return `Not updated since ${day}${time}`;
+  }
+
+  async runCheck(cwd, machine, force, cx, redirected = false) {
     const seq = ++this.checkSeq;
     const targetMachine = machine ?? null;
     const targetKey = this.targetKey || `${targetMachine}|${cwd}`;
@@ -1402,7 +1466,17 @@ export default class GitGraph extends View {
       const rootNorm = normalizePathForMatch(this.repoRoot);
       return cwdNorm === rootNorm || cwdNorm.startsWith(rootNorm.endsWith("/") ? rootNorm : `${rootNorm}/`);
     };
+    const redirect = async () => {
+      if (redirected || !(await this.folderMissing(cwd, targetMachine))) return false;
+      const folder = await this.replacementFolder(cwd, targetMachine);
+      if (seq !== this.checkSeq) return true;
+      if (!folder) return false;
+      await this.runCheck(folder, targetMachine, force, cx, true);
+      if (this.targetKey === targetKey && !this.failing) this.saveRepoCache(cwd, targetMachine);
+      return true;
+    };
     const preserveOnError = () => {
+      this.failing = true;
       this.refreshing = false;
       this.loading = false;
       this.lastPollAt = Date.now();
@@ -1439,6 +1513,8 @@ export default class GitGraph extends View {
       ]);
       if (seq !== this.checkSeq) return;
       const [rootResult, branchResult, headResult, refsResult, remotesResult, defaultResult, configuredResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
+      if ((rootResult == null || rootResult.code !== 0) && await redirect()) return;
+      if (seq !== this.checkSeq) return;
       if (rootResult == null) {
         if (currentRepoLoaded()) {
           preserveOnError();
@@ -1477,9 +1553,12 @@ export default class GitGraph extends View {
         upstream,
       };
       parsedWorktrees = parseWorktrees(read(worktreeResult));
+      this.rememberWorktrees(parsedWorktrees, root, targetMachine);
       this.nonGitKeys.delete(targetKey);
       this.notGitRepo = false;
     } catch {
+      if (seq !== this.checkSeq) return;
+      if (await redirect()) return;
       if (seq !== this.checkSeq) return;
       if (currentRepoLoaded()) {
         preserveOnError();
@@ -1517,7 +1596,7 @@ export default class GitGraph extends View {
       }
       this.refreshSelectedWorktree(updatedWorktrees, cx);
       this.refreshing = false;
-      this.lastPollAt = Date.now();
+      this.markFresh();
       this.saveRepoCache(cwd, targetMachine);
       cx.notify();
       return;
@@ -1548,6 +1627,7 @@ export default class GitGraph extends View {
       this.refreshSelectedWorktree(updatedWorktrees, cx);
       this.refreshing = false;
       this.loading = false;
+      this.failing = true;
       this.lastPollAt = Date.now();
       this.saveRepoCache(cwd, targetMachine);
       cx.notify();
@@ -1614,7 +1694,12 @@ export default class GitGraph extends View {
     await this.rebuildLayout(force ? String(Date.now()) : "", cx);
     if (seq !== this.checkSeq) return;
     if (!rootChanged) this.refreshSelectedWorktree(updatedWorktrees, cx);
-    this.lastPollAt = Date.now();
+    if (logFailed) {
+      this.failing = true;
+      this.lastPollAt = Date.now();
+    } else {
+      this.markFresh();
+    }
     this.saveRepoCache(cwd, targetMachine);
     this.loadGithub(parsed.root, targetMachine, cx);
     cx.notify();
@@ -1868,6 +1953,7 @@ export default class GitGraph extends View {
   saveRepoCache(cwd, machine) {
     if (!this.repoRoot || !this.historyCommits.length) return;
     const snapshot = {
+      checkedAt: this.checkedAt,
       repoRoot: this.repoRoot,
       repoMachine: this.repoMachine,
       branch: this.branch,
@@ -1900,6 +1986,8 @@ export default class GitGraph extends View {
     if (!this.repoCache.has(targetKey)) return false;
     const cached = this.repoCache.get(targetKey);
     if (!cached || cached.loadedMode !== this.mode) return false;
+    this.checkedAt = cached.checkedAt ?? 0;
+    this.failing = false;
     this.repoRoot = cached.repoRoot;
     this.repoMachine = cached.repoMachine;
     this.branch = cached.branch;
@@ -2099,6 +2187,22 @@ export default class GitGraph extends View {
       this.worktreeDetails = { path: wt.path, pendingCommits, jjOps };
       asyncCx.notify();
     });
+  }
+
+  renderStaleNotice(label, t) {
+    return h_flex()
+      .id("gg-stale")
+      .flex_none()
+      .items_center()
+      .gap(6)
+      .px(12)
+      .py(4)
+      .bg(t.hover)
+      .border_b_1()
+      .border_color(t.border)
+      .tooltip(`Git could not be read in ${this.activeCwd}`)
+      .child(div().size(6).rounded_full().flex_none().bg(t.blocked))
+      .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.foreground).child(label));
   }
 
   renderWorktreeActionStatus(t, cx) {
@@ -3597,6 +3701,7 @@ export default class GitGraph extends View {
       : null;
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const agentGroups = groupAgents(liveAgentsMap).filter(group => group.state !== "idle");
+    const staleLabel = this.repoRoot && !this.notGitRepo ? this.staleLabel() : null;
     let body;
     if (this.loading) {
       body = this.messageState("Loading history...", null, t);
@@ -3621,6 +3726,7 @@ export default class GitGraph extends View {
       .text_color(t.foreground)
       .text_size(12)
       .child(this.header(t, cx))
+      .when(Boolean(staleLabel), element => element.child(this.renderStaleNotice(staleLabel, t)))
       .when(Boolean(this.repoRoot && !this.notGitRepo && (this.syncStrip || agentGroups.length)), element => element.child(this.renderStatusStrip(agentGroups, t)))
       .when(this.legendOpen, element => element.child(this.renderLegend(t)))
       .when(Boolean(this.actionMessage || this.actionError), element =>
