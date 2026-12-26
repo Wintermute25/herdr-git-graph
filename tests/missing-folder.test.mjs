@@ -98,3 +98,36 @@ test("says since when it is not updated if git cannot be read, and stops when it
   await check(at("repo"));
   assert.equal(view.staleLabel(view.checkedAt + 60000), null);
 }));
+
+test("a git command that never answers does not freeze the graph", () => sample(async ({ view, check, commit, at }) => {
+  const jobs = [];
+  const cx = { notify() {}, spawn: run => jobs.push(run(cx)) };
+  await check(at("repo"));
+  commit("two");
+  const exec = herdr.exec;
+  let answer;
+  herdr.exec = () => new Promise(resolve => { answer = () => resolve({ code: 1, stdout: "", stderr: "" }); });
+  view.scheduleCheck(at("repo"), null, false, cx);
+  view.releaseStuck(cx, view.checkStartedAt + 60000);
+  assert.equal(view.checkingRepo, true);
+  view.releaseStuck(cx, view.checkStartedAt + 121000);
+  assert.equal(view.checkingRepo, false);
+  assert.match(view.staleLabel(view.checkedAt + 121000), /^Not updated since /);
+  herdr.exec = exec;
+  view.scheduleCheck(at("repo"), null, false, cx);
+  answer();
+  await jobs[1];
+  assert.equal(view.historyCommits[0].subject, "two");
+  assert.equal(view.staleLabel(view.checkedAt + 121000), null);
+}));
+
+test("loading more commits never blocks updates for good", () => sample(async ({ view, check, at }) => {
+  const cx = { notify() {}, spawn: run => run(cx) };
+  await check(at("repo"));
+  view.hasMore = true;
+  herdr.exec = () => new Promise(() => {});
+  view.loadMore(cx);
+  assert.equal(view.loadingMore, true);
+  view.releaseStuck(cx, view.moreStartedAt + 121000);
+  assert.equal(view.loadingMore, false);
+}));

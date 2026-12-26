@@ -31,6 +31,7 @@ const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
 const STALE_AFTER_MS = 30000;
+const STUCK_AFTER_MS = 120000;
 const PR_TTL_MS = 60000;
 const PAGE_SIZE = 60;
 const LOAD_MORE_THRESHOLD_PX = 900;
@@ -628,6 +629,10 @@ export default class GitGraph extends View {
     this.inferredAgentWorktree = new Map();
     this.checkSeq = 0;
     this.checkingRepo = false;
+    this.checkRun = 0;
+    this.checkStartedAt = 0;
+    this.moreRun = 0;
+    this.moreStartedAt = 0;
     this.pendingCheck = false;
     this.pendingCwd = null;
     this.pendingMachine = null;
@@ -658,6 +663,7 @@ export default class GitGraph extends View {
     if (target.cwd) this.scheduleCheck(target.cwd, target.machine, false, cx);
     this.timer = cx.timer.every(TICK_MS, timerCx => {
       if (checking()) return;
+      this.releaseStuck(timerCx);
       const current = activeTarget();
       if (!current.cwd) return;
       const currentKey = `${current.machine ?? ""}|${current.cwd}`;
@@ -1085,6 +1091,24 @@ export default class GitGraph extends View {
     this.drainCheck(cx);
   }
 
+  releaseStuck(cx, now = Date.now()) {
+    if (this.checkingRepo && now - this.checkStartedAt > STUCK_AFTER_MS) {
+      this.checkRun++;
+      this.checkSeq++;
+      this.checkingRepo = false;
+      this.refreshing = false;
+      this.loading = false;
+      this.failing = true;
+      cx.notify();
+    }
+    if (this.loadingMore && now - this.moreStartedAt > STUCK_AFTER_MS) {
+      this.moreRun++;
+      this.loadingMore = false;
+      this.prefetching = false;
+      cx.notify();
+    }
+  }
+
   drainCheck(cx) {
     if (checking() || this.checkingRepo) return;
     const cwd = this.pendingCwd;
@@ -1097,10 +1121,13 @@ export default class GitGraph extends View {
     this.pendingForce = false;
     this.pendingCheck = false;
     this.checkingRepo = true;
+    this.checkStartedAt = Date.now();
+    const run = ++this.checkRun;
     cx.spawn(async asyncCx => {
       try {
         await this.runCheck(cwd, machine, force, asyncCx);
       } catch {
+        if (run !== this.checkRun) return;
         if (this.pendingCwd === cwd) {
           this.loading = false;
         }
@@ -1109,6 +1136,7 @@ export default class GitGraph extends View {
         this.refreshing = false;
         this.pendingPrefetch = false;
       } finally {
+        if (run !== this.checkRun) return;
         this.checkingRepo = false;
         if (this.pendingCheck) {
           this.drainCheck(asyncCx);
@@ -2056,6 +2084,8 @@ export default class GitGraph extends View {
     const skip = this.historyCommits.length;
     this.prefetching = Boolean(silent);
     this.loadingMore = true;
+    this.moreStartedAt = Date.now();
+    const run = ++this.moreRun;
     cx.notify();
     cx.spawn(async asyncCx => {
       try {
@@ -2068,7 +2098,7 @@ export default class GitGraph extends View {
         } catch {
           log = null;
         }
-        if (this.repoRoot !== repoRoot || this.repoMachine !== machine || this.mode !== mode || this.head !== expectedHead) return;
+        if (run !== this.moreRun || this.repoRoot !== repoRoot || this.repoMachine !== machine || this.mode !== mode || this.head !== expectedHead) return;
         const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, this.remotes) : [];
         const hasMore = parsedCommits.length > PAGE_SIZE;
         const next = hasMore ? parsedCommits.slice(0, PAGE_SIZE) : parsedCommits;
@@ -2086,6 +2116,7 @@ export default class GitGraph extends View {
         await this.rebuildLayout("", asyncCx);
         this.saveRepoCache(this.activeCwd, this.activeMachine);
       } finally {
+        if (run !== this.moreRun) return;
         this.loadingMore = false;
         this.prefetching = false;
         asyncCx.notify();
