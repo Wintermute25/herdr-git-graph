@@ -2,3 +2,7 @@
 .DS_Store
 **/gpui-kit.d.ts
 **/jsconfig.json
+.atl/
+odd/
+mods/projects/logos/
+mods/git-graph/cache/

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const repo = fileURLToPath(new URL("..", import.meta.url));
+const repo = fileURLToPath(new URL("../..", import.meta.url));
 const run = (script, app) => spawnSync("sh", [join(repo, script)], { env: { PATH: process.env.PATH, HOME: app, HERDR_APP_HOME: app }, encoding: "utf8" });
 
 function withApp(check) {
@@ -52,3 +52,10 @@ test("stops when Herdr was never opened", () => withApp(app => {
   assert.equal(result.status, 1);
   assert.equal(existsSync(join(app, "missing")), false);
 }));
+
+test("the shipped layout leaves both options off", () => {
+  const layout = readFileSync(join(repo, "layouts/git-graph.json"), "utf8");
+  assert.match(layout, /"tidyWorktrees": false/);
+  assert.match(layout, /"skipPermissions": false/);
+  assert.doesNotMatch(layout, /accounts/);
+});
